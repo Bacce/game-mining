@@ -1,0 +1,795 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Scrollable Destructible Terrain</title>
+    <style>
+      body {
+        background-color: #222;
+        color: #eee;
+        font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        margin: 0;
+        padding: 20px;
+        overflow: hidden; /* Hide scrollbars */
+      }
+      #gameContainer {
+        position: relative;
+        box-shadow: 0 0 30px rgba(0, 0, 0, 0.8);
+        border: 4px solid #444;
+      }
+      canvas {
+        display: block;
+        background-color: #fff; /* White = Empty Air */
+        cursor: crosshair;
+      }
+      #ui {
+        margin-bottom: 15px;
+        background: #333;
+        padding: 10px;
+        border-radius: 8px;
+        display: flex;
+        gap: 15px;
+        align-items: center;
+      }
+      button,
+      input[type="file"] {
+        cursor: pointer;
+        padding: 5px 10px;
+      }
+      .instructions {
+        font-size: 0.85em;
+        color: #aaa;
+        margin-top: 5px;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="ui">
+      <b>Map Controls:</b>
+      <span style="font-size: 0.8em; color: #aaa"
+        >(Maps must be loaded from mask.png, texture.png, and background.png on
+        the server)</span
+      >
+    </div>
+
+    <div id="gameContainer">
+      <canvas id="gameCanvas" width="800" height="600"></canvas>
+    </div>
+
+    <div class="instructions">
+      ARROWS: Move & Jump | MOUSE: Click/Drag to dig | SPACE: Drop Bomb | Map
+      scrolls automatically<br />
+      PRESS 'S': Show Mask & Background Layers Below
+    </div>
+
+    <div
+      id="debugContainer"
+      style="margin-top: 20px; width: 100vw; max-width: 100%; overflow: auto"
+    >
+      <div
+        id="debugImages"
+        style="display: flex; flex-direction: column; gap: 20px; padding: 20px"
+      ></div>
+    </div>
+
+    <script>
+      // --- Configuration ---
+      const VIEWPORT_W = 800;
+      const VIEWPORT_H = 600;
+
+      // Physics Constants
+      const GRAVITY = 0.6;
+      const MOVE_SPEED = 6;
+      const JUMP_FORCE = -12;
+      const FRICTION = 0.8; // Horizontal damping
+      const SLOPE_HEIGHT = 10; // How many pixels we can step up automatically
+
+      // Map Settings
+      const DEFAULT_MAP_W = 3000;
+      const DEFAULT_MAP_H = 2000;
+      const BRUSH_RADIUS = 15; // 30px diameter
+
+      // --- Setup ---
+      const canvas = document.getElementById("gameCanvas");
+      const ctx = canvas.getContext("2d");
+
+      // The "Mask" Canvas (Offscreen) - Holds the exact logical state (Black=destructible, Red=indestructible, White=air)
+      const worldCanvas = document.createElement("canvas");
+      worldCanvas.width = DEFAULT_MAP_W;
+      worldCanvas.height = DEFAULT_MAP_H;
+      const worldCtx = worldCanvas.getContext("2d", {
+        willReadFrequently: true,
+      });
+
+      // The "Texture" Canvas (Offscreen) - Holds the visual rendering (Brown dirt, Green grass, Grey metal) drawn from the mask
+      const textureCanvas = document.createElement("canvas");
+      textureCanvas.width = DEFAULT_MAP_W;
+      textureCanvas.height = DEFAULT_MAP_H;
+      const textureCtx = textureCanvas.getContext("2d", {
+        willReadFrequently: true,
+      });
+
+      // The "Background" Canvas (Offscreen) - Holds the static background visual (Blue sky & Dark brown walls)
+      const bgCanvas = document.createElement("canvas");
+      bgCanvas.width = DEFAULT_MAP_W;
+      bgCanvas.height = DEFAULT_MAP_H;
+      const bgCtx = bgCanvas.getContext("2d", {
+        willReadFrequently: true,
+      });
+
+      // --- State ---
+      const camera = { x: 0, y: 0 };
+      const keys = {
+        ArrowUp: false,
+        ArrowLeft: false,
+        ArrowRight: false,
+        ArrowDown: false,
+        Space: false,
+      };
+
+      const mouse = { x: 0, y: 0, isDown: false };
+      const activeBombs = [];
+      const activeExplosions = [];
+
+      const player = {
+        x: 100,
+        y: 100,
+        width: 24,
+        height: 24,
+        vx: 0,
+        vy: 0,
+        color: "#e74c3c", // Red square
+        grounded: false,
+      };
+
+      // --- Initialization ---
+
+      function loadPreGeneratedImages() {
+        return new Promise((resolve, reject) => {
+          let loaded = 0;
+          let error = false;
+          const images = {
+            mask: new Image(),
+            bg: new Image(),
+            tex: new Image(),
+          };
+
+          const checkDone = () => {
+            if (error) return; // Already rejected
+            if (loaded === 3) resolve(images);
+          };
+
+          const onLoad = () => {
+            loaded++;
+            checkDone();
+          };
+          const onError = () => {
+            if (!error) {
+              error = true;
+              reject(new Error("Fallback to generator"));
+            }
+          };
+
+          images.mask.onload = onLoad;
+          images.mask.onerror = onError;
+          images.mask.src = "mask.png";
+          images.bg.onload = onLoad;
+          images.bg.onerror = onError;
+          images.bg.src = "background.png";
+          images.tex.onload = onLoad;
+          images.tex.onerror = onError;
+          images.tex.src = "texture.png";
+        });
+      }
+
+      function init() {
+        loadPreGeneratedImages()
+          .then((images) => {
+            console.log("Successfully loaded map components from images!");
+            const w = images.mask.width;
+            const h = images.mask.height;
+            worldCanvas.width = w;
+            worldCanvas.height = h;
+            textureCanvas.width = w;
+            textureCanvas.height = h;
+            bgCanvas.width = w;
+            bgCanvas.height = h;
+
+            worldCtx.drawImage(images.mask, 0, 0);
+            bgCtx.drawImage(images.bg, 0, 0);
+            textureCtx.drawImage(images.tex, 0, 0);
+
+            respawnPlayer();
+            requestAnimationFrame(gameLoop);
+          })
+          .catch((err) => {
+            console.error("Failed to load map arrays:", err);
+            alert(
+              "Error: Could not load the map files (mask.png, texture.png, background.png). Please make sure they are saved on the server.",
+            );
+          });
+      }
+
+      function respawnPlayer() {
+        player.x = 100;
+        player.y = 100;
+        player.vx = 0;
+        player.vy = 0;
+        camera.x = 0;
+        camera.y = 0;
+      }
+
+      // --- Input Handling ---
+
+      window.addEventListener("keydown", (e) => {
+        if (keys.hasOwnProperty(e.code)) keys[e.code] = true;
+        if (e.code === "Space" && !e.repeat) {
+          activeBombs.push({
+            x: player.x + player.width / 2,
+            y: player.y + player.height / 2,
+            vx: player.vx * 0.5,
+            vy: 0,
+            createdAt: Date.now(),
+          });
+        }
+      });
+
+      window.addEventListener("keyup", (e) => {
+        if (keys.hasOwnProperty(e.code)) keys[e.code] = false;
+      });
+
+      canvas.addEventListener("mousedown", (e) => {
+        mouse.isDown = true;
+        updateMousePos(e);
+        modifyTerrain();
+      });
+      window.addEventListener("mouseup", () => (mouse.isDown = false));
+      canvas.addEventListener("mousemove", (e) => {
+        updateMousePos(e);
+        if (mouse.isDown) modifyTerrain();
+      });
+
+      function updateMousePos(e) {
+        const rect = canvas.getBoundingClientRect();
+        // Mouse coordinates relative to Viewport
+        mouse.x = e.clientX - rect.left;
+        mouse.y = e.clientY - rect.top;
+      }
+
+      // --- Core Logic: Destruction ---
+
+      function getClampedMouseWorldPos() {
+        let worldX = mouse.x + camera.x;
+        let worldY = mouse.y + camera.y;
+
+        const px = player.x + player.width / 2;
+        const py = player.y + player.height / 2;
+
+        const dist = Math.hypot(worldX - px, worldY - py);
+
+        // 1 player width is 24px. The center is 12px deep. +24 distance = 36px reach.
+        const maxDist = player.width * 1.5;
+
+        if (dist > maxDist) {
+          worldX = px + ((worldX - px) * maxDist) / dist;
+          worldY = py + ((worldY - py) * maxDist) / dist;
+        }
+
+        return { x: Math.floor(worldX), y: Math.floor(worldY) };
+      }
+
+      function isPlayerMoving() {
+        // Safe check for velocity floating points to define "not moving"
+        return Math.abs(player.vx) > 0.5 || Math.abs(player.vy) > 0.5;
+      }
+
+      function modifyTerrain() {
+        if (isPlayerMoving()) return;
+
+        const pos = getClampedMouseWorldPos();
+        destroyTerrainAt(pos.x, pos.y, BRUSH_RADIUS);
+      }
+
+      function destroyTerrainAt(worldX, worldY, radius) {
+        const startX = Math.floor(worldX - radius);
+        const startY = Math.floor(worldY - radius);
+        const size = radius * 2;
+
+        const imgData = worldCtx.getImageData(startX, startY, size, size);
+        const data = imgData.data;
+
+        const texImgData = textureCtx.getImageData(startX, startY, size, size);
+        const texData = texImgData.data;
+
+        for (let y = -radius; y < radius; y++) {
+          for (let x = -radius; x < radius; x++) {
+            if (x * x + y * y <= radius * radius) {
+              const px = x + radius;
+              const py = y + radius;
+
+              if (px >= 0 && px < size && py >= 0 && py < size) {
+                const idx = (py * size + px) * 4;
+                const r = data[idx];
+                const g = data[idx + 1];
+                const b = data[idx + 2];
+
+                // Check purely from the logic Mask layer
+                // Indestructible: Red
+                const isIndestructible = r > 150 && g < 100 && b < 100;
+
+                if (!isIndestructible) {
+                  data[idx] = 255; // R
+                  data[idx + 1] = 255; // G
+                  data[idx + 2] = 255; // B
+                  data[idx + 3] = 255; // Alpha
+
+                  // Also clear visual texture
+                  texData[idx + 3] = 0; // Alpha
+                }
+              }
+            }
+          }
+        }
+        worldCtx.putImageData(imgData, startX, startY);
+        textureCtx.putImageData(texImgData, startX, startY);
+      }
+
+      function updateBombs() {
+        const now = Date.now();
+        for (let i = activeBombs.length - 1; i >= 0; i--) {
+          const bomb = activeBombs[i];
+          if (now - bomb.createdAt >= 5000) {
+            // Explode bomb with larger radius
+            destroyTerrainAt(bomb.x, bomb.y, 40);
+            activeExplosions.push({
+              x: bomb.x,
+              y: bomb.y,
+              radius: 40,
+              createdAt: now,
+            });
+            activeBombs.splice(i, 1);
+          } else {
+            // Apply Gravity
+            bomb.vy += GRAVITY;
+
+            // X movement & Slope rolling
+            if (Math.abs(bomb.vx) > 0.01) {
+              bomb.x += bomb.vx;
+              if (checkRectCollision(bomb.x - 6, bomb.y - 6, 12, 12)) {
+                let movedUp = false;
+                for (let step = 1; step <= 6; step++) {
+                  if (
+                    !checkRectCollision(bomb.x - 6, bomb.y - 6 - step, 12, 12)
+                  ) {
+                    bomb.y -= step;
+                    movedUp = true;
+                    break;
+                  }
+                }
+                if (!movedUp) {
+                  bomb.x -= bomb.vx; // Undo X
+                  bomb.vx *= -0.5; // Bounce off wall
+                }
+              }
+            }
+
+            // Y movement
+            bomb.y += bomb.vy;
+            let onGround = false;
+
+            // Simple Collision Detection (Treating circle radius 6 as 12x12 box)
+            if (checkRectCollision(bomb.x - 6, bomb.y - 6, 12, 12)) {
+              if (bomb.vy > 0) {
+                // Falling down
+                bomb.y = Math.floor(bomb.y);
+                while (checkRectCollision(bomb.x - 6, bomb.y - 6, 12, 12)) {
+                  bomb.y -= 1;
+                }
+                if (bomb.vy > 2) {
+                  bomb.vy *= -0.3; // Bounce on heavy impact
+                } else {
+                  bomb.vy = 0;
+                  onGround = true;
+                }
+              } else if (bomb.vy < 0) {
+                // Rising / ricochet
+                bomb.y = Math.ceil(bomb.y);
+                while (checkRectCollision(bomb.x - 6, bomb.y - 6, 12, 12)) {
+                  bomb.y += 1;
+                }
+                bomb.vy = 0;
+              }
+            } else {
+              // Consider on ground if exactly 1 pixel above the ground
+              if (checkRectCollision(bomb.x - 6, bomb.y - 5, 12, 12)) {
+                onGround = true;
+              }
+            }
+
+            // Slope Rolling Behavior
+            if (onGround) {
+              bomb.vx *= 0.9; // Apply base friction
+
+              // Probe pixel space down-right and down-left
+              const freeRight = !checkRectCollision(
+                bomb.x - 6 + 2,
+                bomb.y - 4,
+                12,
+                12,
+              );
+              const freeLeft = !checkRectCollision(
+                bomb.x - 6 - 2,
+                bomb.y - 4,
+                12,
+                12,
+              );
+
+              if (freeRight && !freeLeft) {
+                bomb.vx += 0.4; // Induces rolling right
+              } else if (freeLeft && !freeRight) {
+                bomb.vx -= 0.4; // Induces rolling left
+              }
+            }
+
+            // Player pushing bombs
+            if (
+              player.x < bomb.x + 6 &&
+              player.x + player.width > bomb.x - 6 &&
+              player.y < bomb.y + 6 &&
+              player.y + player.height > bomb.y - 6
+            ) {
+              const dx = bomb.x - (player.x + player.width / 2);
+              const dy = bomb.y - (player.y + player.height / 2);
+
+              if (Math.abs(dx) > Math.abs(dy)) {
+                bomb.vx += Math.sign(dx) * 1.5;
+              } else if (dy > 0) {
+                bomb.vy += 1.5;
+              }
+            }
+
+            // Delete if falls off the world map
+            if (bomb.y > worldCanvas.height) {
+              activeBombs.splice(i, 1);
+            }
+          }
+        }
+      }
+
+      // --- Core Logic: Collision Detection ---
+
+      function checkBombCollision(x, y, w, h) {
+        for (let i = 0; i < activeBombs.length; i++) {
+          const bomb = activeBombs[i];
+          const bx = bomb.x - 6;
+          const by = bomb.y - 6;
+          const bw = 12;
+          const bh = 12;
+          if (x < bx + bw && x + w > bx && y < by + bh && y + h > by) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function checkPlayerCollision(x, y, w, h) {
+        return checkRectCollision(x, y, w, h); // Removed bomb check
+      }
+
+      // Checks if a rectangle at x,y is colliding with Black pixels
+      function checkRectCollision(x, y, w, h) {
+        const startX = Math.floor(x);
+        const startY = Math.floor(y);
+        const width = Math.ceil(x + w) - startX;
+        const height = Math.ceil(y + h) - startY;
+
+        if (width <= 0 || height <= 0) return false;
+
+        // Optimization: Only get data for the player's bounding box
+        // Note: In a heavy loop, we might optimize this further, but modern browsers handle this okay for 1 entity.
+        const imgData = worldCtx.getImageData(startX, startY, width, height);
+        const data = imgData.data;
+
+        // Iterate over pixels in the box.
+        // To save performance, we can skip some pixels (stride), but let's be accurate first.
+        const len = data.length;
+        for (let i = 0; i < len; i += 4 * 4) {
+          // Check every 4th pixel for speed
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+
+          // Still checking collision directly against logic mask.
+          // Air is White (>240 for R, G, B). Everything else is solid.
+          if (r < 240 || g < 240 || b < 240) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      // --- Core Logic: Physics & Slopes ---
+
+      function updatePhysics() {
+        // 1. Horizontal Input
+        if (keys.ArrowLeft) player.vx -= 1;
+        if (keys.ArrowRight) player.vx += 1;
+
+        // Friction / Speed Limit
+        player.vx *= FRICTION;
+        if (player.vx > MOVE_SPEED) player.vx = MOVE_SPEED;
+        if (player.vx < -MOVE_SPEED) player.vx = -MOVE_SPEED;
+        if (Math.abs(player.vx) < 0.1) player.vx = 0;
+
+        // 2. Vertical Input (Jump)
+        if (keys.ArrowUp && player.grounded) {
+          player.vy = JUMP_FORCE;
+          player.grounded = false;
+        }
+
+        // 3. Gravity
+        player.vy += GRAVITY;
+
+        // 4. Move X (with Slope Handling)
+        player.grounded = false; // Assume air until we hit floor
+        let isWallSliding = false;
+
+        // Check current position before moving
+        const oldX = player.x;
+        const oldY = player.y;
+
+        // Apply X velocity
+        player.x += player.vx;
+
+        // Collision Check X
+        if (
+          checkPlayerCollision(player.x, player.y, player.width, player.height)
+        ) {
+          // We hit a wall. BUT, is it a slope?
+          // Check if we can step up (Slope Logic)
+          let movedUp = false;
+
+          // Only try to step up if we are near the ground (or were just on it)
+          // We try to move the player UP pixel by pixel until they fit
+          for (let i = 1; i <= SLOPE_HEIGHT; i++) {
+            // Check if moving up 'i' pixels resolves collision
+            if (
+              !checkPlayerCollision(
+                player.x,
+                player.y - i,
+                player.width,
+                player.height,
+              )
+            ) {
+              player.y -= i; // Commit the move up
+              movedUp = true;
+              break;
+            }
+          }
+
+          if (!movedUp) {
+            // It's a steep wall, undo X movement
+            player.x = oldX;
+            player.vx = 0;
+            // Activate wall slide if intentionally pushing into the wall while falling
+            if (player.vy > 0) {
+              isWallSliding = true;
+            }
+          }
+        }
+
+        // 5. Move Y
+        if (isWallSliding) {
+          player.vy = Math.min(player.vy, 1.5); // Slow slide down the wall
+        }
+        player.y += player.vy;
+
+        // Collision Check Y
+        if (
+          checkPlayerCollision(player.x, player.y, player.width, player.height)
+        ) {
+          if (player.vy > 0) {
+            // Falling down -> Hit Floor
+            // Push player up out of the floor pixel by pixel until clear
+            // (Simple iterative solver is fast enough for low speeds)
+            player.y = Math.floor(player.y);
+            let limit = 100;
+            while (
+              checkPlayerCollision(
+                player.x,
+                player.y,
+                player.width,
+                player.height,
+              ) &&
+              limit-- > 0
+            ) {
+              player.y -= 1;
+            }
+            player.vy = 0;
+            player.grounded = true;
+          } else if (player.vy < 0) {
+            // Jumping up -> Hit Ceiling
+            // Push player down
+            player.y = Math.ceil(player.y);
+            let limit = 100;
+            while (
+              checkPlayerCollision(
+                player.x,
+                player.y,
+                player.width,
+                player.height,
+              ) &&
+              limit-- > 0
+            ) {
+              player.y += 1;
+            }
+            player.vy = 0;
+          }
+        }
+
+        // World Boundary Checks
+        if (player.x < 0) player.x = 0;
+        if (player.y < 0) player.y = 0;
+        if (player.x > worldCanvas.width - player.width)
+          player.x = worldCanvas.width - player.width;
+
+        // Fall off the world -> Respawn
+        if (player.y > worldCanvas.height) {
+          respawnPlayer();
+        }
+      }
+
+      // --- Core Logic: Camera & Rendering ---
+
+      function updateCamera() {
+        // Target position: Center player in screen
+        const targetX = player.x - VIEWPORT_W / 2 + player.width / 2;
+        const targetY = player.y - VIEWPORT_H / 2 + player.height / 2;
+
+        // Smooth Camera (Linear Interpolation)
+        // 0.1 is the smoothing factor (lower is slower/smoother)
+        camera.x += (targetX - camera.x) * 0.1;
+        camera.y += (targetY - camera.y) * 0.1;
+
+        // Clamp Camera to World Bounds
+        // Don't show outside the map on left/top
+        if (camera.x < 0) camera.x = 0;
+        if (camera.y < 0) camera.y = 0;
+
+        // Don't show outside the map on right/bottom
+        if (camera.x + VIEWPORT_W > worldCanvas.width)
+          camera.x = worldCanvas.width - VIEWPORT_W;
+        if (camera.y + VIEWPORT_H > worldCanvas.height)
+          camera.y = worldCanvas.height - VIEWPORT_H;
+      }
+
+      function gameLoop() {
+        // 1. Update Logic
+        updatePhysics();
+        updateCamera();
+        updateBombs();
+
+        // 2. Clear Screen
+        ctx.clearRect(0, 0, VIEWPORT_W, VIEWPORT_H);
+
+        // Ensure source coordinates are integers to prevent sub-pixel blurring artifacts
+        const camX = Math.floor(camera.x);
+        const camY = Math.floor(camera.y);
+
+        // 3. Draw The Background Layer (Static)
+        ctx.drawImage(
+          bgCanvas,
+          camX,
+          camY,
+          VIEWPORT_W,
+          VIEWPORT_H, // Source (Crop)
+          0,
+          0,
+          VIEWPORT_W,
+          VIEWPORT_H, // Destination (Screen)
+        );
+
+        // 4. Draw The Foreground Texture Layer (Destructible)
+        ctx.drawImage(
+          textureCanvas,
+          camX,
+          camY,
+          VIEWPORT_W,
+          VIEWPORT_H,
+          0,
+          0,
+          VIEWPORT_W,
+          VIEWPORT_H,
+        );
+
+        // 4.5. Draw Explosions
+        const now = Date.now();
+        for (let i = activeExplosions.length - 1; i >= 0; i--) {
+          const exp = activeExplosions[i];
+          const life = now - exp.createdAt;
+          if (life > 500) {
+            activeExplosions.splice(i, 1);
+            continue;
+          }
+
+          const alpha = 1 - life / 500;
+          const screenX = Math.round(exp.x) - camX;
+          const screenY = Math.round(exp.y) - camY;
+
+          const grad = ctx.createRadialGradient(
+            screenX,
+            screenY,
+            0,
+            screenX,
+            screenY,
+            exp.radius,
+          );
+          grad.addColorStop(0, `rgba(255, 255, 0, ${alpha})`); // Yellow center
+          grad.addColorStop(0.5, `rgba(255, 100, 0, ${alpha})`); // Orange middle
+          grad.addColorStop(1, `rgba(255, 0, 0, ${alpha})`); // Red edge
+
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(screenX, screenY, exp.radius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // 5. Draw Bombs
+        activeBombs.forEach((bomb) => {
+          const screenX = Math.round(bomb.x) - camX;
+          const screenY = Math.round(bomb.y) - camY;
+
+          ctx.fillStyle = "#000000";
+          ctx.beginPath();
+          ctx.arc(screenX, screenY, 6, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Draw Time Remaining
+          const timeLeft = Math.ceil(
+            (5000 - (Date.now() - bomb.createdAt)) / 1000,
+          );
+          ctx.fillStyle = "#ffffff";
+          ctx.font = "bold 14px Arial";
+          ctx.textAlign = "center";
+          // Add a black outline for better visibility
+          ctx.strokeStyle = "#000000";
+          ctx.lineWidth = 3;
+          ctx.strokeText(timeLeft, screenX, screenY - 12);
+          ctx.fillText(timeLeft, screenX, screenY - 12);
+        });
+
+        // 6. Draw Player
+        // Player position relative to rendering camera
+        const screenX = Math.round(player.x) - camX;
+        const screenY = Math.round(player.y) - camY;
+
+        ctx.fillStyle = player.color;
+        ctx.fillRect(screenX, screenY, player.width, player.height);
+
+        // 7. Draw Mouse Brush UI
+        if (!isPlayerMoving()) {
+          const pos = getClampedMouseWorldPos();
+          const screenX = pos.x - camX;
+          const screenY = pos.y - camY;
+
+          ctx.strokeStyle = "#ff0000";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(screenX, screenY, BRUSH_RADIUS, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // Loop
+        requestAnimationFrame(gameLoop);
+      }
+
+      // Start
+      init();
+    </script>
+  </body>
+</html>
